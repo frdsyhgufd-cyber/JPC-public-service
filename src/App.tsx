@@ -92,6 +92,53 @@ const rocToWesternDate = (rocDate: string) => {
   return `${westernYear}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
 };
 
+
+// --- 自動統計期間 ---
+// 規則：每月 15 日起，統計月份為上個月，填寫期限為當月 15 日至 30 日（2 月為月底）。
+// 1–14 日維持上一期（已過期限）。日期一律以台灣時間計算。
+const getTaipeiDateParts = (date: Date) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(date);
+  const get = (t: string) => parseInt(parts.find(p => p.type === t)?.value || '0', 10);
+  return { year: get('year'), month: get('month'), day: get('day') };
+};
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+const computeAutoPeriod = (date: Date) => {
+  const { year, month, day } = getTaipeiDateParts(date);
+  // 填寫期限所在的月份：15 日起是本月，否則是上個月
+  let fillYear = year;
+  let fillMonth = month;
+  if (day < 15) {
+    fillMonth -= 1;
+    if (fillMonth === 0) { fillMonth = 12; fillYear -= 1; }
+  }
+  // 統計月份 = 填寫月份的上一個月
+  let statYear = fillYear;
+  let statMonth = fillMonth - 1;
+  if (statMonth === 0) { statMonth = 12; statYear -= 1; }
+  const lastDay = new Date(fillYear, fillMonth, 0).getDate();
+  const endDay = Math.min(30, lastDay);
+  return {
+    currentYear: statYear - 1911,
+    currentMonth: statMonth,
+    deadlineStart: `${fillYear}-${pad2(fillMonth)}-15`,
+    deadlineEnd: `${fillYear}-${pad2(fillMonth)}-${pad2(endDay)}`,
+  };
+};
+
+const applyAutoPeriod = (raw: SystemConfig | null, now: Date): SystemConfig | null => {
+  if (!raw) return raw;
+  if (raw.autoPeriod === false) return raw;
+  return { ...raw, ...computeAutoPeriod(now) };
+};
+
+// 'YYYY-MM-DD' 以台灣時間解讀
+const taipeiDayStart = (ymd: string) => new Date(`${ymd}T00:00:00+08:00`);
+const taipeiDayEnd = (ymd: string) => new Date(`${ymd}T23:59:59.999+08:00`);
+
 interface ConfirmModalProps {
   isOpen: boolean;
   title: string;
@@ -141,7 +188,14 @@ export default function App() {
   const [view, setView] = useState<'home' | 'evaluator' | 'admin-login' | 'admin'>('home');
   const [loading, setLoading] = useState(true);
   const [loadingError, setLoadingError] = useState<string | null>(null);
-  const [config, setConfig] = useState<SystemConfig | null>(null);
+  const [rawConfig, setConfig] = useState<SystemConfig | null>(null);
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 60 * 1000);
+    return () => clearInterval(t);
+  }, []);
+  // 實際使用的設定：自動模式下依日期算出統計月份與期限
+  const config = useMemo(() => applyAutoPeriod(rawConfig, now), [rawConfig, now]);
   const [physicians, setPhysicians] = useState<Physician[]>([]);
   const [evaluators, setEvaluators] = useState<Evaluator[]>([]);
   const [items, setItems] = useState<EvaluationItem[]>([]);
@@ -256,12 +310,10 @@ export default function App() {
 
   const isWithinDeadline = useMemo(() => {
     if (!config) return false;
-    const now = new Date();
-    const start = new Date(config.deadlineStart);
-    const end = new Date(config.deadlineEnd);
-    end.setHours(23, 59, 59, 999);
+    const start = taipeiDayStart(config.deadlineStart);
+    const end = taipeiDayEnd(config.deadlineEnd);
     return now >= start && now <= end;
-  }, [config]);
+  }, [config, now]);
 
   const hasSubmitted = (evaluatorId: string) => {
     return submissions.some(s => s.evaluatorId === evaluatorId);
@@ -337,6 +389,7 @@ export default function App() {
         {view === 'admin' && isLoggedIn && (
           <AdminDashboard 
             config={config}
+            rawConfig={rawConfig}
             physicians={physicians}
             evaluators={evaluators}
             items={items}
@@ -615,7 +668,7 @@ function AdminLoginView({ correctPassword, onSuccess, onBack }: any) {
   );
 }
 
-function AdminDashboard({ config, physicians, evaluators, items, submissions, specialBonuses, onBack }: any) {
+function AdminDashboard({ config, rawConfig, physicians, evaluators, items, submissions, specialBonuses, onBack }: any) {
   const [activeTab, setActiveTab] = useState<'system' | 'personnel' | 'items' | 'records' | 'report'>('system');
 
   return (
@@ -648,7 +701,7 @@ function AdminDashboard({ config, physicians, evaluators, items, submissions, sp
       {/* Main Content */}
       <main className="flex-1 p-12 overflow-y-auto">
         <AnimatePresence mode="wait">
-          {activeTab === 'system' && <SystemSettings key="system" config={config} />}
+          {activeTab === 'system' && <SystemSettings key="system" config={rawConfig} />}
           {activeTab === 'personnel' && <PersonnelManagement key="personnel" physicians={physicians} evaluators={evaluators} config={config} specialBonuses={specialBonuses} items={items} />}
           {activeTab === 'items' && <ItemManagement key="items" items={items} />}
           {activeTab === 'records' && <RecordManagement key="records" submissions={submissions} evaluators={evaluators} config={config} />}
@@ -678,6 +731,8 @@ function AdminNavItem({ active, onClick, icon, label }: any) {
 
 function SystemSettings({ config }: { config: SystemConfig, key?: string }) {
   const [localConfig, setLocalConfig] = useState(config);
+  const autoMode = localConfig.autoPeriod !== false;
+  const auto = computeAutoPeriod(new Date());
 
   const handleSave = async () => {
     if (localConfig.currentMonth < 1 || localConfig.currentMonth > 12) {
@@ -699,6 +754,28 @@ function SystemSettings({ config }: { config: SystemConfig, key?: string }) {
     <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="max-w-2xl">
       <h2 className="text-2xl font-bold mb-8">系統設定</h2>
       <div className="bg-white p-8 rounded-3xl border border-stone-200 shadow-sm space-y-6">
+        <label className="flex items-start gap-3 p-4 bg-emerald-50 border border-emerald-100 rounded-2xl cursor-pointer">
+          <input
+            type="checkbox"
+            className="mt-1 w-5 h-5"
+            checked={autoMode}
+            onChange={(e) => setLocalConfig({ ...localConfig, autoPeriod: e.target.checked })}
+          />
+          <span>
+            <span className="block font-semibold text-stone-800">依日期自動設定統計月份與填寫期限</span>
+            <span className="block text-sm text-stone-500 mt-1">
+              每月 15 日起，統計月份自動換成上個月，填寫期限為當月 15 日至 30 日（2 月為月底）。
+              取消勾選即可手動設定下方欄位。
+            </span>
+            {autoMode && (
+              <span className="block text-sm text-emerald-700 mt-2 font-medium">
+                目前自動設定：{auto.currentYear}年 {auto.currentMonth}月，填寫期限 {westernToROCDate(auto.deadlineStart)} ~ {westernToROCDate(auto.deadlineEnd)}
+              </span>
+            )}
+          </span>
+        </label>
+
+        <fieldset disabled={autoMode} className={cn("space-y-6", autoMode && "opacity-50")}>
         <div className="grid grid-cols-2 gap-6">
           <div>
             <label className="block text-sm font-medium text-stone-500 mb-2">系統年份 (民國)</label>
@@ -744,6 +821,8 @@ function SystemSettings({ config }: { config: SystemConfig, key?: string }) {
             />
           </div>
         </div>
+
+        </fieldset>
 
         <div>
           <label className="block text-sm font-medium text-stone-500 mb-2">後台登入密碼</label>

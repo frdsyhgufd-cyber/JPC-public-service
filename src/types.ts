@@ -24,6 +24,7 @@ export interface SystemConfig {
   deadlineStart: string; // YYYY-MM-DD
   deadlineEnd: string;   // YYYY-MM-DD
   adminPassword: string;
+  autoPeriod?: boolean; // 未設定或 true：依日期自動設定統計月份與填寫期限
 }
 
 export interface Submission {
